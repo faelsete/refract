@@ -6,6 +6,8 @@ const config_mod = @import("config.zig");
 const rfrt_io = @import("rfrt_io.zig");
 const session_mod = @import("session.zig");
 const mflash_kv_mod = @import("mflash_kv.zig");
+const dflash2_mod = @import("../qwen38/dflash2.zig");
+const gdn_metal = @import("../qwen38/gdn_metal.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Buffer = metal.Buffer;
@@ -15,9 +17,12 @@ const KvPrecision = metal.KvPrecision;
 const Qwen4Config = config_mod.Qwen4Config;
 const Qwen4MetalSession = session_mod.Qwen4MetalSession;
 const QsaLayerState = session_mod.QsaLayerState;
+const DFlash2Config = dflash2_mod.DFlash2Config;
+const DFlash2MetalSession = dflash2_mod.DFlash2MetalSession;
+const WeightPrecision = gdn_metal.WeightPrecision;
 
-pub const RFKV_MAGIC: [8]u8 = "RFKV0001".*;
-pub const RFKV_VERSION: u32 = 1;
+pub const RFKV_MAGIC: [8]u8 = "RFKV0002".*;
+pub const RFKV_VERSION: u32 = 2;
 pub const RFKV_HEADER_BYTES: usize = 128;
 pub const STAGING_CAP_BYTES: usize = 64 * 1024 * 1024;
 pub const FILE_EXTENSION: []const u8 = ".rfkv";
@@ -25,7 +30,8 @@ pub const FILE_EXTENSION: []const u8 = ".rfkv";
 pub const FLAG_HAS_PLE: u32 = 1 << 0;
 pub const FLAG_HAS_MTP_STATE: u32 = 1 << 1;
 pub const FLAG_HAS_LOGITS: u32 = 1 << 2;
-pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_PLE | FLAG_HAS_MTP_STATE | FLAG_HAS_LOGITS;
+pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
+pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_PLE | FLAG_HAS_MTP_STATE | FLAG_HAS_LOGITS | FLAG_HAS_DFLASH2;
 
 pub const KvDiskCacheError = error{
     InvalidMagic,
@@ -44,6 +50,7 @@ pub const Header = struct {
     flags: u32 = 0,
     model_fingerprint: u64 = 0,
     kv_quant: KvPrecision = .i8,
+    dflash2_kv_f16: bool = false,
     mtp_pos: u32 = 0,
     seq_len: u32 = 0,
     num_layers: u32 = 0,
@@ -56,6 +63,11 @@ pub const Header = struct {
     mrope_pos_offset: i64 = 0,
     ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0),
     expected_file_size: u64 = 0,
+    dflash2_num_layers: u32 = 0,
+    dflash2_kv_dim: u32 = 0,
+    dflash2_ring_cap: u32 = 0,
+    dflash2_ctx_len: u32 = 0,
+    dflash2_fingerprint: u64 = 0,
 
     pub fn hasPle(self: Header) bool {
         return (self.flags & FLAG_HAS_PLE) != 0;
@@ -69,13 +81,18 @@ pub const Header = struct {
         return (self.flags & FLAG_HAS_LOGITS) != 0;
     }
 
+    pub fn hasDflash2(self: Header) bool {
+        return (self.flags & FLAG_HAS_DFLASH2) != 0;
+    }
+
     pub fn encode(self: Header, out: *[RFKV_HEADER_BYTES]u8) void {
         @memset(out, 0);
         @memcpy(out[0..8], &RFKV_MAGIC);
         std.mem.writeInt(u32, out[8..12], self.version, .little);
         std.mem.writeInt(u32, out[12..16], self.flags, .little);
         std.mem.writeInt(u64, out[16..24], self.model_fingerprint, .little);
-        out[24] = @intFromEnum(self.kv_quant);
+        out[24] = @backingInt(self.kv_quant);
+        out[25] = if (self.dflash2_kv_f16) 1 else 0;
         std.mem.writeInt(u32, out[28..32], self.mtp_pos, .little);
         std.mem.writeInt(u32, out[32..36], self.seq_len, .little);
         std.mem.writeInt(u32, out[36..40], self.num_layers, .little);
@@ -90,6 +107,11 @@ pub const Header = struct {
             std.mem.writeInt(u32, out[80 + i * 4 ..][0..4], self.ple_prev[i], .little);
         }
         std.mem.writeInt(u64, out[96..104], self.expected_file_size, .little);
+        std.mem.writeInt(u32, out[104..108], self.dflash2_num_layers, .little);
+        std.mem.writeInt(u32, out[108..112], self.dflash2_kv_dim, .little);
+        std.mem.writeInt(u32, out[112..116], self.dflash2_ring_cap, .little);
+        std.mem.writeInt(u32, out[116..120], self.dflash2_ctx_len, .little);
+        std.mem.writeInt(u64, out[120..128], self.dflash2_fingerprint, .little);
     }
 
     pub fn decode(raw: *const [RFKV_HEADER_BYTES]u8) KvDiskCacheError!Header {
@@ -100,8 +122,13 @@ pub const Header = struct {
         if ((flags & ~KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
 
         const kv_quant: KvPrecision = switch (raw[24]) {
-            @intFromEnum(KvPrecision.f32) => .f32,
-            @intFromEnum(KvPrecision.i8) => .i8,
+            @backingInt(KvPrecision.f32) => .f32,
+            @backingInt(KvPrecision.i8) => .i8,
+            else => return error.CorruptHeader,
+        };
+        const dflash2_kv_f16: bool = switch (raw[25]) {
+            0 => false,
+            1 => true,
             else => return error.CorruptHeader,
         };
 
@@ -111,10 +138,24 @@ pub const Header = struct {
         const num_gdn_layers = std.mem.readInt(u32, raw[44..48], .little);
         const token_count = std.mem.readInt(u32, raw[48..52], .little);
         const mtp_pos = std.mem.readInt(u32, raw[28..32], .little);
+        const dflash2_num_layers = std.mem.readInt(u32, raw[104..108], .little);
+        const dflash2_kv_dim = std.mem.readInt(u32, raw[108..112], .little);
+        const dflash2_ring_cap = std.mem.readInt(u32, raw[112..116], .little);
+        const dflash2_ctx_len = std.mem.readInt(u32, raw[116..120], .little);
+        const dflash2_fingerprint = std.mem.readInt(u64, raw[120..128], .little);
 
         if (seq_len == 0 or token_count != seq_len) return error.CorruptHeader;
         if (num_layers == 0 or num_qsa_layers +| num_gdn_layers != num_layers) return error.CorruptHeader;
         if ((flags & FLAG_HAS_MTP_STATE) != 0 and mtp_pos == 0) return error.CorruptHeader;
+        if ((flags & FLAG_HAS_DFLASH2) != 0) {
+            if (dflash2_num_layers == 0 or dflash2_kv_dim == 0 or dflash2_ring_cap == 0 or dflash2_ctx_len != seq_len) {
+                return error.CorruptHeader;
+            }
+        } else {
+            if (dflash2_kv_f16 or dflash2_num_layers != 0 or dflash2_kv_dim != 0 or dflash2_ring_cap != 0 or dflash2_ctx_len != 0 or dflash2_fingerprint != 0) {
+                return error.CorruptHeader;
+            }
+        }
 
         var ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
         for (0..config_mod.MAX_NGRAM_SIZE) |i| {
@@ -131,6 +172,7 @@ pub const Header = struct {
             .flags = flags,
             .model_fingerprint = std.mem.readInt(u64, raw[16..24], .little),
             .kv_quant = kv_quant,
+            .dflash2_kv_f16 = dflash2_kv_f16,
             .mtp_pos = mtp_pos,
             .seq_len = seq_len,
             .num_layers = num_layers,
@@ -143,6 +185,11 @@ pub const Header = struct {
             .mrope_pos_offset = std.mem.readInt(i64, raw[72..80], .little),
             .ple_prev = ple_prev,
             .expected_file_size = expected_file_size,
+            .dflash2_num_layers = dflash2_num_layers,
+            .dflash2_kv_dim = dflash2_kv_dim,
+            .dflash2_ring_cap = dflash2_ring_cap,
+            .dflash2_ctx_len = dflash2_ctx_len,
+            .dflash2_fingerprint = dflash2_fingerprint,
         };
     }
 };
@@ -151,6 +198,7 @@ pub const SaveOptions = struct {
     ttl_days: u32 = 7,
     max_bytes: u64 = 50 * 1024 * 1024 * 1024,
     logits: ?[]const f32 = null,
+    dflash2_session: ?*DFlash2MetalSession = null,
 };
 
 pub const PruneStats = struct {
@@ -166,6 +214,7 @@ pub const SaveResult = struct {
     file_name: [37]u8,
     seq_len: usize,
     bytes_written: u64,
+    saved_dflash2: bool = false,
     prune_stats: PruneStats,
 };
 
@@ -192,6 +241,7 @@ pub const DiskMatch = struct {
 pub const LoadOptions = struct {
     expected_fingerprint: ?u64 = null,
     logits_out: ?[]f32 = null,
+    dflash2_session: ?*DFlash2MetalSession = null,
 };
 
 pub const LoadResult = struct {
@@ -200,6 +250,7 @@ pub const LoadResult = struct {
     model_fingerprint: u64,
     has_logits: bool,
     loaded_logits: bool,
+    dflash2_loaded: bool = false,
     bytes_read: u64,
 };
 
@@ -227,7 +278,7 @@ pub fn computePrefixHashHex(
 ) [32]u8 {
     var h = Sha256.init(.{});
     const fp_le = std.mem.nativeToLittle(u64, model_fingerprint);
-    const kv_tag = [1]u8{@intFromEnum(kv_precision)};
+    const kv_tag = [1]u8{@backingInt(kv_precision)};
     const len_le = std.mem.nativeToLittle(u64, @intCast(tokens.len));
     h.update(std.mem.asBytes(&fp_le));
     h.update(&kv_tag);
@@ -310,6 +361,80 @@ fn pleConvBytes(cfg: *const Qwen4Config) u64 {
     return @as(u64, cfg.pleConvStateLen()) * @as(u64, cfg.hcDim()) * @sizeOf(f32);
 }
 
+const DFlash2Layout = struct {
+    num_layers: u32 = 0,
+    kv_dim: u32 = 0,
+    ring_cap: u32 = 0,
+    ctx_len: u32 = 0,
+    kv_f16: bool = false,
+};
+
+fn computeDflash2Fingerprint(cfg: *const DFlash2Config, precision: WeightPrecision, total_params: usize) u64 {
+    var h = std.hash.Wyhash.init(0x4446_4C32_4B56_4348);
+    const vals = [_]u64{
+        @intCast(total_params),
+        @backingInt(precision),
+        @intCast(cfg.vocab_size),
+        @intCast(cfg.hidden_size),
+        @intCast(cfg.intermediate_size),
+        @intCast(cfg.num_hidden_layers),
+        @intCast(cfg.num_attention_heads),
+        @intCast(cfg.num_key_value_heads),
+        @intCast(cfg.head_dim),
+        @as(u32, @bitCast(cfg.rms_norm_eps)),
+        @as(u32, @bitCast(cfg.rope_theta)),
+        @intCast(cfg.sliding_window),
+        @intCast(cfg.num_target_layers),
+        @intCast(cfg.num_target_taps),
+    };
+    for (vals) |v| {
+        const le = std.mem.nativeToLittle(u64, v);
+        h.update(std.mem.asBytes(&le));
+    }
+    for (cfg.targetLayers()) |tid| {
+        const le = std.mem.nativeToLittle(u64, @intCast(tid));
+        h.update(std.mem.asBytes(&le));
+    }
+    return h.final();
+}
+
+fn dflash2PerRingBytes(layout: DFlash2Layout) KvDiskCacheError!u64 {
+    const slots: u64 = @min(@as(u64, layout.ctx_len), @as(u64, layout.ring_cap));
+    const elem_bytes: u64 = if (layout.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+    const row_bytes = std.math.mul(u64, @as(u64, layout.kv_dim), elem_bytes) catch return error.ByteSizeOverflow;
+    return std.math.mul(u64, slots, row_bytes) catch return error.ByteSizeOverflow;
+}
+
+fn dflash2PayloadBytes(layout: DFlash2Layout) KvDiskCacheError!u64 {
+    const per_ring = try dflash2PerRingBytes(layout);
+    const per_layer = std.math.mul(u64, 2, per_ring) catch return error.ByteSizeOverflow;
+    return std.math.mul(u64, @as(u64, layout.num_layers), per_layer) catch return error.ByteSizeOverflow;
+}
+
+fn dflash2SessionMatchesHeader(df: *const DFlash2MetalSession, hdr: *const Header) bool {
+    if (!hdr.hasDflash2()) return false;
+    const cfg = &df.weights.config;
+    if (hdr.dflash2_num_layers != cfg.num_hidden_layers) return false;
+    if (hdr.dflash2_num_layers != df.kv_rings.len) return false;
+    if (hdr.dflash2_kv_dim != cfg.kvDim()) return false;
+    if (hdr.dflash2_ring_cap != df.ring_cap) return false;
+    if (hdr.dflash2_kv_f16 != df.kv_f16) return false;
+    if (hdr.dflash2_ctx_len != hdr.seq_len) return false;
+    const fp = computeDflash2Fingerprint(cfg, df.weights.precision, df.weights.total_params);
+    return hdr.dflash2_fingerprint == fp;
+}
+
+/// Checks whether `sub_path` exists and starts with the current `RFKV0002` magic + version,
+/// so stale `RFKV0001` entries are transparently superseded instead of blocking a fresh save.
+pub fn isCurrentCacheFile(dir: Io.Dir, io: Io, sub_path: []const u8) bool {
+    var f = dir.openFile(io, sub_path, .{ .mode = .read_only }) catch return false;
+    defer f.close(io);
+    var head: [12]u8 = undefined;
+    rfrt_io.readExactAt(&f, io, 0, &head) catch return false;
+    if (!std.mem.eql(u8, head[0..8], &RFKV_MAGIC)) return false;
+    return std.mem.readInt(u32, head[8..12], .little) == RFKV_VERSION;
+}
+
 fn computeExpectedFileSize(
     cfg: *const Qwen4Config,
     kv_precision: KvPrecision,
@@ -317,6 +442,7 @@ fn computeExpectedFileSize(
     flags: u32,
     mtp_pos: u32,
     vocab_size: u32,
+    df_layout: DFlash2Layout,
 ) KvDiskCacheError!u64 {
     var total: u64 = RFKV_HEADER_BYTES;
     const tok_bytes = std.math.mul(u64, seq_len, @sizeOf(u32)) catch return error.ByteSizeOverflow;
@@ -340,6 +466,10 @@ fn computeExpectedFileSize(
         const hyper_bytes: u64 = @as(u64, cfg.hcDim()) * @sizeOf(f32);
         const mtp_qsa = try qsaLayerPayloadBytes(cfg, kv_precision, mtp_pos);
         total = std.math.add(u64, total, hyper_bytes + mtp_qsa) catch return error.ByteSizeOverflow;
+    }
+    if ((flags & FLAG_HAS_DFLASH2) != 0) {
+        const df_bytes = try dflash2PayloadBytes(df_layout);
+        total = std.math.add(u64, total, df_bytes) catch return error.ByteSizeOverflow;
     }
     if ((flags & FLAG_HAS_LOGITS) != 0) {
         const lg_bytes = std.math.mul(u64, vocab_size, @sizeOf(f32)) catch return error.ByteSizeOverflow;
@@ -789,8 +919,27 @@ pub fn save(
         flags |= FLAG_HAS_LOGITS;
     }
 
+    var df_layout = DFlash2Layout{};
+    var df_fingerprint: u64 = 0;
+    if (opts.dflash2_session) |df| {
+        if (df.stashed_tap_count > 0 or df.in_flight_stash_cmd != null) {
+            try df.flushStashedTargetContextGpu();
+        }
+        if (df.ctx_len != tokens.len) return error.ShapeMismatch;
+        if (df.kv_rings.len != df.weights.config.num_hidden_layers) return error.ShapeMismatch;
+        flags |= FLAG_HAS_DFLASH2;
+        df_layout = .{
+            .num_layers = std.math.cast(u32, df.weights.config.num_hidden_layers) orelse return error.ByteSizeOverflow,
+            .kv_dim = std.math.cast(u32, df.weights.config.kvDim()) orelse return error.ByteSizeOverflow,
+            .ring_cap = std.math.cast(u32, df.ring_cap) orelse return error.ByteSizeOverflow,
+            .ctx_len = std.math.cast(u32, df.ctx_len) orelse return error.ByteSizeOverflow,
+            .kv_f16 = df.kv_f16,
+        };
+        df_fingerprint = computeDflash2Fingerprint(&df.weights.config, df.weights.precision, df.weights.total_params);
+    }
+
     const vocab_u32: u32 = std.math.cast(u32, cfg.vocab_size) orelse return error.ByteSizeOverflow;
-    const expected_file_size = try computeExpectedFileSize(cfg, kv_prec, seq_len, flags, mtp_pos_u32, vocab_u32);
+    const expected_file_size = try computeExpectedFileSize(cfg, kv_prec, seq_len, flags, mtp_pos_u32, vocab_u32, df_layout);
 
     const file_hex = computePrefixHashHex(model_fingerprint, kv_prec, tokens);
     const file_name = formatCacheFileName(&file_hex);
@@ -807,6 +956,7 @@ pub fn save(
         .flags = flags,
         .model_fingerprint = model_fingerprint,
         .kv_quant = kv_prec,
+        .dflash2_kv_f16 = df_layout.kv_f16,
         .mtp_pos = mtp_pos_u32,
         .seq_len = seq_len,
         .num_layers = @intCast(cfg.num_hidden_layers),
@@ -819,6 +969,11 @@ pub fn save(
         .mrope_pos_offset = session.mrope_pos_offset,
         .ple_prev = session.ple_prev,
         .expected_file_size = expected_file_size,
+        .dflash2_num_layers = df_layout.num_layers,
+        .dflash2_kv_dim = df_layout.kv_dim,
+        .dflash2_ring_cap = df_layout.ring_cap,
+        .dflash2_ctx_len = df_layout.ctx_len,
+        .dflash2_fingerprint = df_fingerprint,
     };
     var hdr_raw: [RFKV_HEADER_BYTES]u8 = undefined;
     hdr.encode(&hdr_raw);
@@ -846,7 +1001,11 @@ pub fn save(
         @as(u64, cfg.hcDim()) * @sizeOf(f32) + try qsaLayerPayloadBytes(cfg, kv_prec, mtp_pos_u32)
     else
         0;
-    const max_private_bytes = @max(qsa_total_bytes, mtp_total_bytes);
+    const df_total_bytes: u64 = if (opts.dflash2_session != null)
+        try dflash2PayloadBytes(df_layout)
+    else
+        0;
+    const max_private_bytes = @max(@max(qsa_total_bytes, mtp_total_bytes), df_total_bytes);
 
     if (max_private_bytes > 0) {
         const elem_bytes: usize = @intCast(kvPrecisionBytes(kv_prec));
@@ -894,9 +1053,19 @@ pub fn save(
 
         if (save_mtp) {
             const last_h = session.activeLastHyper();
-            try writer.writePrivateSpan(last_h, 0, last_h.logical_bytes);
+            const hyper_bytes: u64 = @as(u64, cfg.hcDim()) * @sizeOf(f32);
+            try writer.writePrivateSpan(last_h, 0, hyper_bytes);
             const mtp_mf: ?*mflash_kv_mod.MFlashKvStore = if (session.mtp_mflash_kv) |*mf| mf else null;
             try writer.writeQsaLayer(cfg, &session.mtp_qsa_state.?, mtp_pos_u32, mtp_mf, 0, mflash_scratch);
+            try writer.flush();
+        }
+
+        if (opts.dflash2_session) |df| {
+            const per_ring_bytes = try dflash2PerRingBytes(df_layout);
+            for (df.kv_rings) |*ring| {
+                try writer.writePrivateSpan(&ring.k_ring, 0, per_ring_bytes);
+                try writer.writePrivateSpan(&ring.v_ring, 0, per_ring_bytes);
+            }
             try writer.flush();
         }
     } else {
@@ -939,6 +1108,7 @@ pub fn save(
         .file_name = file_name,
         .seq_len = tokens.len,
         .bytes_written = expected_file_size,
+        .saved_dflash2 = (opts.dflash2_session != null),
         .prune_stats = prune_stats,
     };
 }
@@ -1087,7 +1257,14 @@ pub fn load(
     }
     if (hdr.vocab_size != cfg.vocab_size) return error.ModelMismatch;
 
-    const computed_size = try computeExpectedFileSize(cfg, hdr.kv_quant, hdr.seq_len, hdr.flags, hdr.mtp_pos, hdr.vocab_size);
+    const df_layout = DFlash2Layout{
+        .num_layers = hdr.dflash2_num_layers,
+        .kv_dim = hdr.dflash2_kv_dim,
+        .ring_cap = hdr.dflash2_ring_cap,
+        .ctx_len = hdr.dflash2_ctx_len,
+        .kv_f16 = hdr.dflash2_kv_f16,
+    };
+    const computed_size = try computeExpectedFileSize(cfg, hdr.kv_quant, hdr.seq_len, hdr.flags, hdr.mtp_pos, hdr.vocab_size, df_layout);
     if (computed_size != hdr.expected_file_size or st.size != hdr.expected_file_size) {
         return error.TruncatedFile;
     }
@@ -1102,8 +1279,13 @@ pub fn load(
         @as(u64, cfg.hcDim()) * @sizeOf(f32) + try qsaLayerPayloadBytes(cfg, hdr.kv_quant, hdr.mtp_pos)
     else
         0;
-    const max_private_bytes = @max(qsa_total_bytes, mtp_total_bytes);
+    const df_total_bytes: u64 = if (hdr.hasDflash2())
+        try dflash2PayloadBytes(df_layout)
+    else
+        0;
+    const max_private_bytes = @max(@max(qsa_total_bytes, mtp_total_bytes), df_total_bytes);
 
+    var dflash2_loaded = false;
     if (max_private_bytes > 0) {
         const elem_bytes: usize = @intCast(kvPrecisionBytes(hdr.kv_quant));
         const need_mflash_scratch = (session.mflash_kv != null or (hdr.hasMtpState() and session.mtp_mflash_kv != null));
@@ -1163,6 +1345,27 @@ pub fn load(
                 try reader.readQsaLayer(cfg, &session.mtp_qsa_state.?, hdr.mtp_pos, mtp_mf, 0, mflash_scratch);
             }
         }
+
+        if (hdr.hasDflash2()) {
+            if (opts.dflash2_session) |df| {
+                if (dflash2SessionMatchesHeader(df, &hdr)) {
+                    df.reset();
+                    const per_ring_bytes = try dflash2PerRingBytes(df_layout);
+                    reader.beginSection(df_total_bytes);
+                    for (df.kv_rings) |*ring| {
+                        try reader.readToPrivateSpan(&ring.k_ring, 0, per_ring_bytes);
+                        try reader.readToPrivateSpan(&ring.v_ring, 0, per_ring_bytes);
+                    }
+                    try reader.flush();
+                    df.ctx_len = hdr.dflash2_ctx_len;
+                    dflash2_loaded = true;
+                } else {
+                    file_offset += df_total_bytes;
+                }
+            } else {
+                file_offset += df_total_bytes;
+            }
+        }
     } else {
         for (session.layer_states) |*st_layer| {
             if (st_layer.* == .linear_attention) {
@@ -1211,6 +1414,7 @@ pub fn load(
         .model_fingerprint = hdr.model_fingerprint,
         .has_logits = hdr.hasLogits(),
         .loaded_logits = loaded_logits,
+        .dflash2_loaded = dflash2_loaded,
         .bytes_read = file_offset,
     };
 }

@@ -5695,6 +5695,295 @@ test "QWEN4-21: SSD KV disk cache save/reset/load 0-ULP parity, model_fingerprin
             try testing.expectEqual(turn3_prompt.items.len + 1, out_ref4.cached_prompt_tokens);
             try testing.expectEqualSlices(u32, s_ref4.toks.items, s4.toks.items);
         }
+
+        // 5. DFlash-2 SSD KV persistence across restart (wraparound `seq_len > sliding_window`,
+        //    `dflash2_synced = true` after disk HIT, speculative drafting active, 0-ULP parity,
+        //    cross-compatibility with `draft_mode = .none`, and mismatch fallback)
+        const df_cache_dir = "zig-out/test-kv-disk-cache-df";
+        const rfrt_df_path = "zig-out/test-kv-disk-df.rfrt";
+        dir.deleteTree(io, df_cache_dir) catch {};
+        defer dir.deleteTree(io, df_cache_dir) catch {};
+        defer dir.deleteFile(io, rfrt_df_path) catch {};
+
+        const df_cfg = qwen38.dflash2.DFlash2Config{
+            .hidden_size = cfg_a.hidden_size,
+            .intermediate_size = 512,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .vocab_size = cfg_a.vocab_size,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 32,
+            .block_size = 8,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+            .selector_rank = 32,
+            .selector_top_k = 8,
+            .mask_token_id = 125,
+            .target_layer_ids = .{ 0, 2, 0, 0, 0, 0, 0, 0 },
+            .num_target_taps = 2,
+            .num_target_layers = cfg_a.num_hidden_layers,
+        };
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0xDF1A_5421);
+        defer df_host.deinit();
+        try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, rfrt_df_path, &host_a, &df_host);
+
+        var df_turn2_prompt: std.ArrayList(u32) = .empty;
+        defer df_turn2_prompt.deinit(allocator);
+        var df_turn1_len: usize = 0;
+
+        {
+            var eng_df1 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_df_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .cascade,
+                .draft_k = 7,
+                .dflash2_dir = null,
+                .use_wy64_prefill = false,
+                .kv_cache_dir = df_cache_dir,
+                .kv_cache_ttl_days = 7,
+                .kv_cache_max_gib = 1,
+                .kv_cache_min_tokens = 24,
+            });
+            defer eng_df1.destroy();
+
+            var s_df1 = Sink{ .alloc = allocator };
+            defer s_df1.toks.deinit(allocator);
+            const out_df1 = try eng_df1.runRequest(.{
+                .prompt = &full_seq, // 48 > sliding_window (32) -> tests ring wraparound!
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_df1), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 0), out_df1.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 8), out_df1.tokens_emitted);
+            try testing.expect(eng_df1.dflash2_synced);
+            try testing.expectEqual(eng_df1.session.pos, eng_df1.active_tokens.items.len);
+            try testing.expectEqual(eng_df1.session.pos, eng_df1.dflash2_session.?.ctx_len);
+
+            df_turn1_len = eng_df1.active_tokens.items.len;
+            try df_turn2_prompt.appendSlice(allocator, eng_df1.active_tokens.items);
+            try df_turn2_prompt.appendSlice(allocator, &.{ 71, 72, 73 });
+
+            // Verify `isCurrentCacheFile` accepts saved RFKV0002 file and rejects legacy RFKV0001
+            const saved_hex = qwen4.kv_disk_cache.computePrefixHashHex(
+                eng_df1.weights.model_fingerprint,
+                .i8,
+                eng_df1.active_tokens.items,
+            );
+            const saved_name = qwen4.kv_disk_cache.formatCacheFileName(&saved_hex);
+            var cdir = try dir.openDir(io, df_cache_dir, .{});
+            defer cdir.close(io);
+            try testing.expect(qwen4.kv_disk_cache.isCurrentCacheFile(cdir, io, &saved_name));
+
+            var legacy_f = try cdir.createFile(io, "legacy_v1.rfkv", .{ .truncate = true });
+            try legacy_f.writePositionalAll(io, "RFKV0001\x01\x00\x00\x00", 0);
+            legacy_f.close(io);
+            try testing.expect(!qwen4.kv_disk_cache.isCurrentCacheFile(cdir, io, "legacy_v1.rfkv"));
+            cdir.deleteFile(io, "legacy_v1.rfkv") catch {};
+        }
+
+        // Restart into brand-new DFlash-2 engine pointing to `df_cache_dir`:
+        // HIT must restore BOTH main KV and DFlash-2 KV (`dflash2_synced = true`)!
+        var s_df2 = Sink{ .alloc = allocator };
+        defer s_df2.toks.deinit(allocator);
+        {
+            var eng_df2 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_df_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .cascade,
+                .draft_k = 7,
+                .dflash2_dir = null,
+                .use_wy64_prefill = false,
+                .kv_cache_dir = df_cache_dir,
+                .kv_cache_ttl_days = 7,
+                .kv_cache_max_gib = 1,
+                .kv_cache_min_tokens = 24,
+            });
+            defer eng_df2.destroy();
+
+            const out_df2 = try eng_df2.runRequest(.{
+                .prompt = df_turn2_prompt.items,
+                .max_new_tokens = 10,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_df2), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(df_turn1_len, out_df2.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 10), out_df2.tokens_emitted);
+            try testing.expect(eng_df2.dflash2_synced);
+            try testing.expectEqual(eng_df2.session.pos, eng_df2.active_tokens.items.len);
+            try testing.expectEqual(eng_df2.session.pos, eng_df2.dflash2_session.?.ctx_len);
+            try testing.expect(eng_df2.total_spec_proposed > 0);
+
+            // Direct 0-ULP DFlash-2 draft parity across save -> reset -> load
+            {
+                var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+                const t_ref = try eng_df2.session.sharedDFlash2Ref(&lm_head_view);
+                const df_ref_res = try eng_df2.dflash2_session.?.draftStepWithLimit(
+                    s_df2.toks.items[s_df2.toks.items.len - 1],
+                    t_ref,
+                    null,
+                    null,
+                    7,
+                );
+                const df_saved = try qwen4.kv_disk_cache.save(
+                    allocator,
+                    io,
+                    df_cache_dir,
+                    eng_df2.weights.model_fingerprint,
+                    &eng_df2.session,
+                    eng_df2.active_tokens.items,
+                    .{ .dflash2_session = &eng_df2.dflash2_session.? },
+                );
+                try testing.expect(df_saved.saved_dflash2);
+                const saved_ctx = eng_df2.dflash2_session.?.ctx_len;
+                eng_df2.dflash2_session.?.reset();
+                try testing.expectEqual(@as(usize, 0), eng_df2.dflash2_session.?.ctx_len);
+
+                const df_file_path = try std.fs.path.join(allocator, &.{ df_cache_dir, &df_saved.file_name });
+                defer allocator.free(df_file_path);
+                const df_loaded = try qwen4.kv_disk_cache.load(
+                    allocator,
+                    io,
+                    df_file_path,
+                    &eng_df2.session,
+                    .{
+                        .expected_fingerprint = eng_df2.weights.model_fingerprint,
+                        .dflash2_session = &eng_df2.dflash2_session.?,
+                    },
+                );
+                try testing.expect(df_loaded.dflash2_loaded);
+                try testing.expectEqual(saved_ctx, eng_df2.dflash2_session.?.ctx_len);
+
+                const df_got_res = try eng_df2.dflash2_session.?.draftStepWithLimit(
+                    s_df2.toks.items[s_df2.toks.items.len - 1],
+                    t_ref,
+                    null,
+                    null,
+                    7,
+                );
+                try testing.expectEqual(df_ref_res.len, df_got_res.len);
+                try testing.expectEqualSlices(u32, df_ref_res.slice(), df_got_res.slice());
+                for (0..df_ref_res.len) |di| {
+                    try testing.expectEqual(
+                        @as(u32, @bitCast(df_ref_res.slot_probs[di])),
+                        @as(u32, @bitCast(df_got_res.slot_probs[di])),
+                    );
+                }
+            }
+
+            // Also verify direct `kv_disk_cache.load` gracefully skips DFlash-2 when ring_cap mismatches
+            var df_mismatch = try qwen38.dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &eng_df2.photon_kernels.?,
+                &q38_k,
+                if (eng_df2.int8_kernels) |*ik| ik else null,
+                &eng_df2.dflash2_kernels.?,
+                &eng_df2.dflash2_weights.?,
+                .{ .ring_cap_override = 16 },
+            );
+            defer df_mismatch.deinit();
+            var m_df = (try qwen4.kv_disk_cache.findBestMatch(
+                allocator,
+                io,
+                df_cache_dir,
+                eng_df2.weights.model_fingerprint,
+                .i8,
+                df_turn2_prompt.items,
+                .{},
+            )) orelse return error.TestUnexpectedResult;
+            defer m_df.deinit(allocator);
+            const lr_mismatch = try qwen4.kv_disk_cache.load(allocator, io, m_df.file_path, &eng_df2.session, .{
+                .expected_fingerprint = eng_df2.weights.model_fingerprint,
+                .dflash2_session = &df_mismatch,
+            });
+            try testing.expectEqual(df_turn1_len, lr_mismatch.seq_len);
+            try testing.expect(!lr_mismatch.dflash2_loaded);
+        }
+
+        // Cross-compatibility: engine with `draft_mode = .none` loads the same `.rfkv` and matches 0-ULP!
+        var s_df_none = Sink{ .alloc = allocator };
+        defer s_df_none.toks.deinit(allocator);
+        {
+            var eng_none = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_df_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+                .kv_cache_dir = df_cache_dir,
+                .kv_cache_ttl_days = 7,
+                .kv_cache_max_gib = 1,
+                .kv_cache_min_tokens = 24,
+            });
+            defer eng_none.destroy();
+
+            const out_none = try eng_none.runRequest(.{
+                .prompt = df_turn2_prompt.items,
+                .max_new_tokens = 10,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_df_none), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(df_turn1_len, out_none.cached_prompt_tokens);
+            try testing.expectEqualSlices(u32, s_df_none.toks.items, s_df2.toks.items);
+        }
+
+        // Uncached fresh reference engine (pure RAM Turn 1 -> Turn 2, no disk cache, no drafter) -> exact 0-ULP match with `eng_df2`!
+        var s_df_ref = Sink{ .alloc = allocator };
+        defer s_df_ref.toks.deinit(allocator);
+        {
+            var ref_df_eng = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_df_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+            });
+            defer ref_df_eng.destroy();
+
+            var s_df_ref1 = Sink{ .alloc = allocator };
+            defer s_df_ref1.toks.deinit(allocator);
+            _ = try ref_df_eng.runRequest(.{
+                .prompt = &full_seq,
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_df_ref1), .push_fn = Sink.push },
+                .io = io,
+            });
+
+            const out_df_ref = try ref_df_eng.runRequest(.{
+                .prompt = df_turn2_prompt.items,
+                .max_new_tokens = 10,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_df_ref), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(df_turn1_len, out_df_ref.cached_prompt_tokens);
+            try testing.expectEqualSlices(u32, s_df_ref.toks.items, s_df2.toks.items);
+        }
     }
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

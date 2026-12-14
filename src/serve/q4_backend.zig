@@ -1337,8 +1337,7 @@ pub const Qwen4ServeEngine = struct {
         var dir = Io.Dir.cwd().openDir(self.io, cache_dir, .{}) catch return false;
         defer dir.close(self.io);
         const fname = qwen4.kv_disk_cache.formatCacheFileName(file_hex);
-        _ = dir.statFile(self.io, &fname, .{}) catch return false;
-        return true;
+        return qwen4.kv_disk_cache.isCurrentCacheFile(dir, self.io, &fname);
     }
 
     fn maybeSaveDiskCache(
@@ -1350,6 +1349,10 @@ pub const Qwen4ServeEngine = struct {
         if (!self.shouldSaveDiskCache(self.active_tokens.items, cache_dir)) return;
         std.debug.assert(sess.pos == self.active_tokens.items.len);
         const max_bytes = self.config.kv_cache_max_gib *| (1024 * 1024 * 1024);
+        const df_save: ?*qwen38.dflash2.DFlash2MetalSession = if (self.dflash2_session) |*df|
+            (if (self.dflash2_synced and df.ctx_len == self.active_tokens.items.len) df else null)
+        else
+            null;
         const t_save0 = metal.profiler.hostTimeNs();
         if (qwen4.kv_disk_cache.save(
             self.allocator,
@@ -1362,13 +1365,14 @@ pub const Qwen4ServeEngine = struct {
                 .ttl_days = self.config.kv_cache_ttl_days,
                 .max_bytes = max_bytes,
                 .logits = logits_opt,
+                .dflash2_session = df_save,
             },
         )) |save_res| {
             self.recordDiskSave(self.active_tokens.items, save_res.file_hex);
             const elapsed_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t_save0)) / 1_000_000.0;
             std.debug.print(
-                "[kv-disk-cache] SAVED seq_len={d} bytes={d} file={s} ({d:.1} ms)\n",
-                .{ save_res.seq_len, save_res.bytes_written, save_res.file_name, elapsed_ms },
+                "[kv-disk-cache] SAVED seq_len={d} bytes={d} dflash2={} file={s} ({d:.1} ms)\n",
+                .{ save_res.seq_len, save_res.bytes_written, save_res.saved_dflash2, save_res.file_name, elapsed_ms },
             );
         } else |err| {
             std.debug.print("[kv-disk-cache] WARN save failed: {s}\n", .{@errorName(err)});
@@ -1731,6 +1735,7 @@ pub const Qwen4ServeEngine = struct {
                             self.logits_scratch
                         else
                             null;
+                        const df_load: ?*qwen38.dflash2.DFlash2MetalSession = if (self.dflash2_session) |*df| df else null;
                         if (qwen4.kv_disk_cache.load(
                             self.allocator,
                             self.io,
@@ -1739,6 +1744,7 @@ pub const Qwen4ServeEngine = struct {
                             .{
                                 .expected_fingerprint = self.weights.model_fingerprint,
                                 .logits_out = logits_dst,
+                                .dflash2_session = df_load,
                             },
                         )) |load_res| {
                             self.invalidateAllPrefixSlots();
@@ -1746,8 +1752,12 @@ pub const Qwen4ServeEngine = struct {
                             try self.active_tokens.appendSlice(self.allocator, req.prompt[0..load_res.seq_len]);
                             self.suffix_drafter.resetAll();
                             if (self.dflash2_session) |*df| {
-                                df.reset();
-                                self.dflash2_synced = false;
+                                if (load_res.dflash2_loaded) {
+                                    self.dflash2_synced = true;
+                                } else {
+                                    df.reset();
+                                    self.dflash2_synced = false;
+                                }
                             }
                             cached_tokens = load_res.seq_len;
                             self.prefix_reuse_hits += 1;
@@ -1756,8 +1766,8 @@ pub const Qwen4ServeEngine = struct {
                             disk_loaded = true;
                             const elapsed_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t_disk0)) / 1_000_000.0;
                             std.debug.print(
-                                "[kv-disk-cache] HIT seq_len={d}/{d} file={s} ({d:.1} ms)\n",
-                                .{ load_res.seq_len, req.prompt.len, disk_match.file_name, elapsed_ms },
+                                "[kv-disk-cache] HIT seq_len={d}/{d} dflash2={} file={s} ({d:.1} ms)\n",
+                                .{ load_res.seq_len, req.prompt.len, load_res.dflash2_loaded, disk_match.file_name, elapsed_ms },
                             );
                         } else |err| {
                             std.debug.print("[kv-disk-cache] WARN load failed ({s}): {s}\n", .{ disk_match.file_name, @errorName(err) });
